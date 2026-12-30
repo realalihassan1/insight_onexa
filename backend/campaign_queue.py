@@ -8,6 +8,7 @@ import math
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import outreach
@@ -25,6 +26,39 @@ LEASE_SECONDS = max(120, int(os.getenv("CAMPAIGN_SEND_LEASE_SECONDS", "300")))
 _stop = threading.Event()
 _threads: list[threading.Thread] = []
 _once = threading.Lock()
+HEARTBEAT_SECONDS = 15
+RECOVERY_SECONDS = 60
+
+
+@contextmanager
+def _heartbeat(touch):
+    """Keep a claim fresh while its worker is busy, so it is never handed to a second worker."""
+    done = threading.Event()
+
+    def beat():
+        while not done.wait(HEARTBEAT_SECONDS):
+            try:
+                if not touch():
+                    return
+            except Exception:  # a locked database must not end the heartbeat
+                logging.exception("Queue heartbeat failed")
+
+    thread = threading.Thread(target=beat, name="campaign-heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+
+
+def _recovery_worker():
+    """Hand work abandoned by a crashed process back to the queue."""
+    while not _stop.wait(RECOVERY_SECONDS):
+        try:
+            odb.recover_campaign_executions()
+            odb.recover_queue_jobs()
+        except Exception:
+            logging.exception("Queue recovery failed")
 
 
 def _utcnow():
@@ -70,6 +104,9 @@ def start_workers():
             t = threading.Thread(target=_campaign_prep_worker, name=f"campaign-prep-{i + 1}", daemon=True)
             _threads.append(t)
             t.start()
+        t = threading.Thread(target=_recovery_worker, name="campaign-recovery", daemon=True)
+        _threads.append(t)
+        t.start()
 
 
 def stop_workers():
@@ -84,7 +121,8 @@ def _worker():
         try:
             job = odb.claim_queue_job()
             if job:
-                _process(job)
+                with _heartbeat(lambda: odb.touch_queue_job(job["id"], job["claim_token"])):
+                    _process(job)
                 continue
         except Exception:
             # A database/provider error should not kill the long-lived worker.
@@ -106,7 +144,8 @@ def _campaign_prep_worker():
         try:
             job = odb.claim_campaign_execution()
             if job:
-                _prepare_campaign(job)
+                with _heartbeat(lambda: odb.touch_campaign_execution(job["campaign_id"], job["claim_token"])):
+                    _prepare_campaign(job)
                 continue
         except Exception:
             logging.exception("Campaign preparation worker could not claim/process a campaign")
@@ -161,7 +200,10 @@ def _process(job):
         return
     if campaign.get("cancelled") or campaign.get("paused"):
         odb.finish_queue_job(job_id, token, "CANCELLED" if campaign.get("cancelled") else "PENDING",
-                             "Campaign cancelled." if campaign.get("cancelled") else "Campaign paused.")
+                             "Campaign cancelled." if campaign.get("cancelled") else "Campaign paused.", count_attempt=False)
+        return
+    if draft.get("status") == odb.SENT and not job["dry_run"]:
+        odb.finish_queue_job(job_id, token, "ACCEPTED", accepted=True)
         return
     if draft.get("status") != odb.APPROVED:
         cancelled = draft.get("status") == odb.CANCELLED
@@ -182,12 +224,16 @@ def _process(job):
                                               SEND_RATE_PER_SECOND, LEASE_SECONDS)
                 if lease.get("token"):
                     wait = max(0, (_parse_time(lease["send_at"]) - _utcnow()).total_seconds())
-                    if wait:
-                        _stop.wait(wait)
+                    deadline = time.monotonic() + wait
+                    while not _stop.is_set() and time.monotonic() < deadline:
+                        _stop.wait(min(5, max(0.01, deadline - time.monotonic())))
+                        current = odb.get_campaign(cid) or {}
+                        if current.get("paused") or current.get("cancelled"):
+                            break  # handled below, without waiting for the slot
                     break
                 _stop.wait(min(1, max(0.1, lease.get("retry_after", 1))))
             if _stop.is_set():
-                odb.finish_queue_job(job_id, token, "PENDING", "Worker stopping.")
+                odb.finish_queue_job(job_id, token, "PENDING", "Worker stopping.", count_attempt=False)
                 return
 
         # Pause/cancel can happen while a worker waits for its shared rate slot.
@@ -196,7 +242,7 @@ def _process(job):
             odb.finish_queue_job(job_id, token, "CANCELLED", "Campaign cancelled.")
             return
         if campaign.get("paused"):
-            odb.finish_queue_job(job_id, token, "RETRYING", "Campaign paused.", retry_after=60)
+            odb.finish_queue_job(job_id, token, "PENDING", "Campaign paused.", count_attempt=False)
             return
         # A user may discard the draft while this worker waits for a shared
         # rate slot. Recheck immediately before handing it to the sender.
@@ -209,6 +255,9 @@ def _process(job):
             )
             return
 
+        if not odb.touch_queue_job(job_id, token):
+            logging.warning("Campaign queue job %s was taken over by another worker; not sending it here", job_id)
+            return
         result = outreach.send_drafts([draft_id], dry)
         row = next((r for r in result.get("results", []) if r.get("draft_id") == draft_id), None)
         if row and row.get("status") in ("SENT", "DRY RUN"):
@@ -233,7 +282,7 @@ def _process(job):
                 # or account cooldown next permits sending.
                 cooldown = odb.account_row(draft.get("sender_account_id")) or {}
                 seconds = _retry_delay_for_block(reason, cooldown)
-                odb.finish_queue_job(job_id, token, "RETRYING", reason, retry_after=seconds)
+                odb.finish_queue_job(job_id, token, "RETRYING", reason, retry_after=seconds, count_attempt=False)
             else:
                 if row and row.get("retryable"):
                     odb.update_draft(draft_id, {"status": odb.FAILED, "error": reason})
@@ -241,6 +290,10 @@ def _process(job):
     except Exception as exc:
         # Unknown failures after SENDING are ambiguous: never replay automatically.
         logging.exception("Campaign queue job %s failed before it could be finalized", job_id)
+        if not dry and (odb.get_draft(draft_id) or {}).get("status") == odb.SENT:
+            # The server had accepted the email; only our bookkeeping afterwards failed.
+            odb.finish_queue_job(job_id, token, "ACCEPTED", accepted=True)
+            return
         odb.finish_queue_job(job_id, token, "FAILED", str(exc))
     finally:
         if lease and lease.get("token"):

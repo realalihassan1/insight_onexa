@@ -175,9 +175,9 @@ const statusColors: Record<string, string> = {
   uncertain: "bg-slate-50 text-slate-600 ring-slate-500/20",
 };
 
-export function Badge({ value, title }: { value: string | null | undefined; title?: string }) {
+export function Badge({ value, title, tone }: { value: string | null | undefined; title?: string; /** status whose colour to use, when the text isn't one */ tone?: string }) {
   const v = value || "—";
-  const key = v.startsWith("FAILED") ? "REJECTED" : v;
+  const key = tone ? tone : v.startsWith("FAILED") ? "REJECTED" : v;
   return (
     <span
       title={title}

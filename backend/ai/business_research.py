@@ -2,15 +2,16 @@
 
 import logging
 
-from ai.json_utils import parse_json_object
-from scraper.website_analyzer import corpus
+from ai.json_utils import parse_json_object, with_feedback
+from scraper.website_analyzer import corpus, page_texts, pages_block
+from utils.evidence import contains, resolve_source
 
 from ai import service_knowledge
 
 
 STATUSES = {"available", "unavailable", "inaccessible", "unknown"}
 EVIDENCE_TYPES = {"verified_fact", "reasonable_possibility"}
-PROMPT_TEXT_LIMIT = 16000
+PROMPT_TEXT_LIMIT = 30000
 logger = logging.getLogger(__name__)
 RESEARCH_KEYS = {
     "business_identity": {"business_name", "industry", "business_model", "location", "website_status"},
@@ -32,22 +33,7 @@ def _strings(value, limit=20, item_limit=500):
 
 
 def _website_pages(site):
-    blocks = []
-    used = 0
-    for page in site.get("pages", []):
-        block = (
-            f"SOURCE URL: {page.get('url', '')}\n"
-            f"Title: {page.get('title', '')}\n"
-            f"Description: {page.get('description', '')}\n"
-            f"Headings: {' | '.join(page.get('headings', []))}\n"
-            f"Page text: {page.get('text', '')}\n"
-        )
-        remaining = PROMPT_TEXT_LIMIT - used
-        if remaining <= 0:
-            break
-        blocks.append(block[:remaining])
-        used += len(blocks[-1])
-    return "\n".join(blocks)
+    return pages_block(site, PROMPT_TEXT_LIMIT)
 
 
 def build_prompt(site, business_info=None, user_notes=""):
@@ -199,15 +185,16 @@ def verify(raw, site, business_info=None, user_notes=""):
         unknown_information=_strings(technology.get("unknown_information")),
     )
 
-    pages = {str(page.get("url") or ""): " ".join(str(page.get(key) or "") for key in ("title", "description", "text", "headings")).casefold()
-             for page in site.get("pages") or []}
-    supplied = " ".join(_text(value, 1000) for value in (business_info or {}).values() if _text(value, 1000)).casefold()
+    pages = page_texts(site)
+    supplied = " ".join(_text(value, 1000) for value in (business_info or {}).values() if _text(value, 1000))
     if supplied:
         pages["Provided business information"] = supplied
     final_url = str(site.get("final_url") or site.get("url") or "")
     if final_url and final_url not in pages:
-        pages[final_url] = corpus(site).casefold()
-    notes = _text(user_notes, 2000).casefold()
+        pages[final_url] = corpus(site)
+    notes = _text(user_notes, 2000)
+    if notes:
+        pages["User-provided notes"] = notes
     evidence = []
     for item in raw.get("evidence") if isinstance(raw.get("evidence"), list) else []:
         if not isinstance(item, dict):
@@ -217,15 +204,10 @@ def verify(raw, site, business_info=None, user_notes=""):
         evidence_type = _text(item.get("evidence_type"), 40)
         if not finding or evidence_type not in EVIDENCE_TYPES:
             continue
-        if source == "User-provided notes":
-            if not notes:
-                continue
-            source_text = notes
-        elif source not in pages:
+        source = resolve_source(source, pages)
+        if not source:
             continue
-        else:
-            source_text = pages[source]
-        if evidence_type == "verified_fact" and finding.casefold() not in source_text:
+        if evidence_type == "verified_fact" and not contains(pages[source], finding):
             # Verified evidence must be a literal excerpt from readable pages.
             continue
         evidence.append({"finding": finding, "source": source, "evidence_type": evidence_type})
@@ -250,6 +232,22 @@ def verify(raw, site, business_info=None, user_notes=""):
         if "Business identity could not be verified." not in base["research_quality"]["missing_information"]:
             base["research_quality"]["missing_information"].append("Business identity could not be verified.")
     return base
+
+
+def _drop_extra_keys(raw):
+    """Extra keys carry nothing we use; ignoring them is safer than losing the whole answer."""
+    if not isinstance(raw, dict):
+        return raw
+    out = {}
+    for section, expected in RESEARCH_KEYS.items():
+        if section in raw:
+            value = raw[section]
+            out[section] = {k: v for k, v in value.items() if k in expected} if isinstance(value, dict) else value
+    if "evidence" in raw:
+        items = raw["evidence"]
+        out["evidence"] = [{k: v for k, v in item.items() if k in {"finding", "source", "evidence_type"}}
+                           if isinstance(item, dict) else item for item in items] if isinstance(items, list) else items
+    return out
 
 
 def validate_output(output):
@@ -309,7 +307,8 @@ def run_stage(client, site, business_info=None, user_notes="", *, attempts=2):
     last_error = ""
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            raw = parse_json_object(client.generate(build_prompt(site, business_info, user_notes)))
+            prompt = with_feedback(build_prompt(site, business_info, user_notes), last_error)
+            raw = _drop_extra_keys(parse_json_object(client.generate(prompt)))
             errors = validate_output(raw)
             if errors:
                 raise ValueError("; ".join(errors))
@@ -317,6 +316,15 @@ def run_stage(client, site, business_info=None, user_notes="", *, attempts=2):
             errors = validate_output(result)
             if errors:
                 raise ValueError("Normalized Prompt 1 output failed schema validation: " + "; ".join(errors))
+            claimed = any(isinstance(e, dict) and e.get("evidence_type") == "verified_fact" for e in raw["evidence"])
+            if claimed and not any(e["evidence_type"] == "verified_fact" for e in result["evidence"]):
+                message = ("None of the verified facts were exact excerpts of the page or source they cite. "
+                           "Copy short excerpts word for word and cite that page's SOURCE URL.")
+                if attempt < max(1, attempts):
+                    raise ValueError(message)
+                # Nothing in this research can be checked, so it must not be trusted.
+                result["research_quality"].update(confidence="low", research_complete=False)
+                result["research_quality"]["missing_information"].append("No finding could be verified against the website.")
             return {"result": result, "status": "succeeded", "attempts": attempt, "error": ""}
         except Exception as exc:  # noqa: BLE001 - stage errors are explicit and retried
             last_error = str(exc)[:500]

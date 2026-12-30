@@ -40,13 +40,12 @@ def run(client, site, business_info=None, user_notes="", *, attempts=2):
             "status": "blocked", "attempts": 0,
             "error": "Prompt 3 was withheld because one or both independent Prompt 2 assessments did not complete.",
         }
-        details = " ".join(x["error"] for x in (website, automation) if x["error"])
+        details = " ".join(dict.fromkeys(x["error"] for x in (website, automation) if x["error"]))
         return {"research": research, "opportunities": opportunities, "prospect_assessment": None,
                 "stages": stages, "status": "incomplete", "error": details}
 
     page_sources = {str(page.get("url") or "") for page in site.get("pages", []) if page.get("url")}
-    allowed_sources = page_sources | {"Provided business information", "Prompt 1 research",
-                                      "Prompt 2 website_digital", "Prompt 2 automation"}
+    allowed_sources = page_sources | set(prospect_assessment.SOURCE_LABELS)
     final = prospect_assessment.assess(client, research, opportunities, allowed_sources, attempts=attempts)
     stages["prompt3_prospect_assessment"] = {key: final[key] for key in ("status", "attempts", "error")}
     status = "complete" if final["status"] == "succeeded" else "incomplete"

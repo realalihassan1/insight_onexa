@@ -45,7 +45,10 @@ import type {
   Stats,
   WebsiteRecent,
   WebsiteResult,
-  WebsiteBatchResult,
+  DiscoveryProvider,
+  WebsiteBatch,
+  WebsiteBatchSummary,
+  WebsiteDiscoveryResult,
   WebsiteDraftBatchResult,
 } from "./types";
 
@@ -403,10 +406,19 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(href), 10_000);
   },
   analyzeWebsite: (url: string, notes = "") => post<WebsiteResult>("/api/website-outreach/analyze", { url, notes }),
-  analyzeWebsites: (urls: string[], source = "manual", sourceLeadIds: Array<number | null> = [], originalSources: string[] = [], sourceCampaignIds: string[] = [], sourceStatuses: string[] = []) =>
-    post<WebsiteBatchResult>("/api/website-outreach/analyze-batch", { urls, source, source_lead_ids: sourceLeadIds, original_sources: originalSources, source_campaign_ids: sourceCampaignIds, source_statuses: sourceStatuses }),
-  websiteBatches: () => get<{ items: Array<{ id: string; source: string; created_at: string; status: string; total: number; processed: number; emails_found: number; no_email: number; failed: number }> }>("/api/website-outreach/batches"),
-  websiteBatch: (id: string) => get<{ id: string; source: string; created_at: string; status: string; total: number; processed: number; emails_found: number; no_email: number; failed: number; items: Array<{ position: number; url: string; source_lead_id: number | null; original_source: string; source_campaign_id: string; source_status: string; status: string; lead_id: number | null; email: string; error: string }> }>(`/api/website-outreach/batches/${encodeURIComponent(id)}`),
+  discoveryProviders: () => get<{ providers: DiscoveryProvider[] }>("/api/website-discovery/providers"),
+  discoverWebsites: (body: { keyword: string; location: string; limit: number; provider: string }) =>
+    post<Job<WebsiteDiscoveryResult>>("/api/website-discovery/search", body),
+  studyWebsites: (body: {
+    urls: string[]; source: string; original_sources: string[]; source_statuses: string[];
+    write_emails: boolean; tone: string; instructions: string; sender_account_id: number | null;
+  }) => post<{ id: string; params?: { batch_id?: string } }>("/api/website-outreach/analyze-batch", body),
+  websiteBatches: () => get<{ items: WebsiteBatchSummary[] }>("/api/website-outreach/batches"),
+  websiteBatch: (id: string) => get<WebsiteBatch>(`/api/website-outreach/batches/${encodeURIComponent(id)}`),
+  cancelWebsiteBatch: (id: string) => post<WebsiteBatch>(`/api/website-outreach/batches/${encodeURIComponent(id)}/cancel`, {}),
+  retryWebsiteBatch: (id: string) => post<{ id: string }>(`/api/website-outreach/batches/${encodeURIComponent(id)}/retry`, {}),
+  createWebsiteCampaign: (name: string, draft_ids: number[]) =>
+    post<{ campaign: CampaignQueueItem; draft_ids: number[]; skipped: { draft_id: number; email: string; reason: string }[] }>("/api/website-outreach/campaign", { name, draft_ids }),
   createWebsiteDraftsBatch: (body: { lead_ids: number[]; service_id?: string; tone?: string; instructions?: string; sender_account_id?: number | null }) =>
     post<WebsiteDraftBatchResult>("/api/website-outreach/drafts-batch", body),
   websiteLead: (leadId: number) => get<WebsiteResult>(`/api/website-outreach/${leadId}`),

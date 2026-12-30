@@ -7,6 +7,10 @@ they run in a worker thread and the UI polls GET /api/jobs/{id}.
 A single write lock ensures only one database-mutating pipeline job
 (search, qualify, send) runs at a time. This prevents concurrent
 qualify/send races and double-clicks starting two send campaigns.
+
+Website discovery and website study run in their own groups: one of each
+at a time, without blocking (or being blocked by) the jobs above. Discovery
+writes nothing, and a study saves each website in one short transaction.
 """
 
 import inspect
@@ -25,6 +29,8 @@ _jobs: Dict[str, Dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
 _write_lock = threading.Lock()
 _active_job_id: Optional[str] = None
+_group_locks: Dict[str, threading.Lock] = {"website_discovery": threading.Lock(), "website_study": threading.Lock()}
+_group_active: Dict[str, str] = {}
 
 
 class JobBusy(RuntimeError):
@@ -71,18 +77,20 @@ def _trim():
         _jobs.pop(j["id"], None)
 
 
-def start_job(kind: str, params: dict, fn: Callable, sync: bool = False):
+def start_job(kind: str, params: dict, fn: Callable, sync: bool = False, group: str = ""):
     """
     Start `fn(progress, log)` under the global write lock.
 
     Raises JobBusy if another write job is running.
     If sync=True the job runs in the calling thread and the finished job
     is returned (used for the fast business search).
+    `group` runs the job under that group's own lock instead (see above).
     """
     global _active_job_id
 
-    if not _write_lock.acquire(blocking=False):
-        raise JobBusy(active_job())
+    lock = _group_locks[group] if group else _write_lock
+    if not lock.acquire(blocking=False):
+        raise JobBusy(get_job(_group_active.get(group, "")) if group else active_job())
 
     job_id = uuid.uuid4().hex[:12]
     job = {
@@ -102,7 +110,10 @@ def start_job(kind: str, params: dict, fn: Callable, sync: bool = False):
 
     with _jobs_lock:
         _jobs[job_id] = job
-        _active_job_id = job_id
+        if group:
+            _group_active[group] = job_id
+        else:
+            _active_job_id = job_id
         _trim()
 
     def log(msg):
@@ -147,7 +158,7 @@ def start_job(kind: str, params: dict, fn: Callable, sync: bool = False):
                 job["finished_at"] = now_iso()
                 if _active_job_id == job_id:
                     _active_job_id = None
-            _write_lock.release()
+            lock.release()
 
     if sync:
         run()

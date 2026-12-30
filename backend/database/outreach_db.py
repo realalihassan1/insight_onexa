@@ -245,6 +245,16 @@ def init_outreach():
                 FOREIGN KEY(batch_id) REFERENCES website_outreach_batches(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS ix_website_batch_items_batch ON website_outreach_batch_items(batch_id, position);
+            -- Text read from a company's website in its latest study.
+            CREATE TABLE IF NOT EXISTS website_pages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lead_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL DEFAULT '{}',
+                fetched_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_website_pages_lead ON website_pages(lead_id, id);
             """
         )
         draft_columns = {row[1] for row in c.execute("PRAGMA table_info(email_drafts)")}
@@ -287,6 +297,13 @@ def init_outreach():
             c.execute("ALTER TABLE website_outreach_batch_items ADD COLUMN source_campaign_id TEXT NOT NULL DEFAULT ''")
         if "source_status" not in item_cols:
             c.execute("ALTER TABLE website_outreach_batch_items ADD COLUMN source_status TEXT NOT NULL DEFAULT ''")
+        if "draft_id" not in item_cols:
+            c.execute("ALTER TABLE website_outreach_batch_items ADD COLUMN draft_id INTEGER")
+        if "note" not in item_cols:
+            c.execute("ALTER TABLE website_outreach_batch_items ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+        batch_cols = {r[1] for r in c.execute("PRAGMA table_info(website_outreach_batches)")}
+        if "options" not in batch_cols:
+            c.execute("ALTER TABLE website_outreach_batches ADD COLUMN options TEXT NOT NULL DEFAULT '{}'")
 
         # A send job that died mid-send leaves drafts in SENDING. We cannot
         # know whether the SMTP server accepted them, so never auto-retry.
@@ -689,7 +706,7 @@ def finish_campaign_execution(cid, token, status, error=""):
     return True
 
 
-def recover_campaign_executions(stale_after_seconds=900):
+def recover_campaign_executions(stale_after_seconds=120):
     """Requeue abandoned preparation jobs; generation skips drafts already created for this campaign."""
     init_outreach()
     cutoff = (_utc_from_iso(now_iso()) - timedelta(seconds=max(60, int(stale_after_seconds)))).isoformat(timespec="seconds")
@@ -727,6 +744,52 @@ def get_campaign(cid):
 
 
 QUEUE_TERMINAL = ("ACCEPTED", "DRY_RUN", "FAILED", "CANCELLED")
+STANDING_IDS = tuple(cid for cid, _name in STANDING_CAMPAIGNS.values())
+
+
+def _settled_status(c, cid):
+    """Status of a campaign with no outstanding queue job and no running preparation."""
+    review = c.execute("SELECT COUNT(*) FROM email_drafts WHERE campaign_id=? AND status IN (?,?)",
+                       (cid, DRAFT, AWAITING_REVIEW)).fetchone()[0]
+    ready = c.execute("SELECT COUNT(*) FROM email_drafts d WHERE campaign_id=? AND status=? AND NOT EXISTS "
+                      "(SELECT 1 FROM campaign_queue_jobs q WHERE q.draft_id=d.id)", (cid, APPROVED)).fetchone()[0]
+    if review:
+        return "AWAITING_REVIEW"
+    if ready:
+        return "READY_TO_SEND"
+    failed = c.execute("SELECT COUNT(*) FROM campaign_queue_jobs WHERE campaign_id=? AND status='FAILED'", (cid,)).fetchone()[0]
+    return "COMPLETED_WITH_ERRORS" if failed else "COMPLETED"
+
+
+def _enqueue_draft(c, cid, draft, dry_run, now):
+    """Give one approved draft a pending job. Returns a reason when it can't be queued."""
+    draft_id, email = int(draft["id"]), str(draft["recipient_email"] or "").strip()
+    if not email:
+        return "The email has no recipient address."
+    job = c.execute("SELECT * FROM campaign_queue_jobs WHERE campaign_id=? AND draft_id=?", (cid, draft_id)).fetchone()
+    other = c.execute("SELECT * FROM campaign_queue_jobs WHERE campaign_id=? AND recipient_key=? AND draft_id!=?",
+                      (cid, email.lower(), draft_id)).fetchone()
+    if other:
+        if other["status"] == "ACCEPTED":
+            return f"{email} was already emailed in this campaign."
+        if other["status"] not in QUEUE_TERMINAL:
+            return f"Another email to {email} is already queued in this campaign."
+        # The earlier email to this address was never sent; this one replaces it.
+        c.execute("DELETE FROM campaign_queue_jobs WHERE id=?", (other["id"],))
+    if job is None:
+        c.execute(
+            """INSERT INTO campaign_queue_jobs
+               (campaign_id,draft_id,recipient_email,recipient_key,status,dry_run,attempts,
+                available_at,created_at,updated_at)
+               VALUES (?,?,?,?,'PENDING',?,0,?,?,?)""",
+            (cid, draft_id, email, email.lower(), int(bool(dry_run)), now, now, now))
+    elif job["status"] == "ACCEPTED":
+        return "This email was already sent."
+    elif job["status"] in QUEUE_TERMINAL:
+        c.execute("""UPDATE campaign_queue_jobs SET status='PENDING',dry_run=?,available_at=?,attempts=0,accepted_at=NULL,
+                   recipient_email=?,recipient_key=?,updated_at=?,error=NULL WHERE id=?""",
+                  (int(bool(dry_run)), now, email, email.lower(), now, job["id"]))
+    return ""
 
 
 def queue_campaign(cid, dry_run=False, draft_ids=None, allow_paused=False):
@@ -741,7 +804,11 @@ def queue_campaign(cid, dry_run=False, draft_ids=None, allow_paused=False):
         if not campaign:
             raise LookupError("Campaign not found.")
         if campaign["cancelled"]:
-            raise ValueError("A cancelled campaign cannot be started.")
+            if cid not in STANDING_IDS:
+                raise ValueError("A cancelled campaign cannot be started.")
+            # The standing campaigns collect every email of their workflow. Cancelling one
+            # discards its pending emails; it must not block emails approved afterwards.
+            c.execute("UPDATE campaigns SET cancelled=0,paused=0,pause_reason=NULL WHERE id=?", (cid,))
         if campaign["paused"] and not allow_paused:
             raise ValueError("Resume this campaign before starting it.")
         sql = "SELECT id, recipient_email FROM email_drafts WHERE campaign_id = ? AND status = ?"
@@ -753,21 +820,11 @@ def queue_campaign(cid, dry_run=False, draft_ids=None, allow_paused=False):
             sql += f" AND id IN ({','.join('?' for _ in ids)})"
             params.extend(ids)
         drafts = c.execute(sql + " ORDER BY id", params).fetchall()
+        refused = []
         for draft in drafts:
-            email = str(draft["recipient_email"] or "").strip()
-            if not email:
-                continue
-            c.execute(
-                """INSERT OR IGNORE INTO campaign_queue_jobs
-                   (campaign_id,draft_id,recipient_email,recipient_key,status,dry_run,attempts,
-                    available_at,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,0,?,?,?)""",
-                (cid, int(draft["id"]), email, email.lower(), "PENDING", int(bool(dry_run)), now, now, now),
-            )
-            c.execute("""UPDATE campaign_queue_jobs SET status='PENDING',dry_run=?,available_at=?,
-                       attempts=0,accepted_at=NULL,updated_at=?,error=NULL
-                       WHERE campaign_id=? AND draft_id=? AND status IN ('DRY_RUN','FAILED')""",
-                      (int(bool(dry_run)), now, now, cid, int(draft["id"])))
+            reason = _enqueue_draft(c, cid, draft, dry_run, now)
+            if reason:
+                refused.append({"draft_id": int(draft["id"]), "email": draft["recipient_email"] or "", "reason": reason})
         count = c.execute(
             "SELECT COUNT(*) FROM campaign_queue_jobs WHERE campaign_id = ?", (cid,)
         ).fetchone()[0]
@@ -775,14 +832,14 @@ def queue_campaign(cid, dry_run=False, draft_ids=None, allow_paused=False):
             raise ValueError("This campaign has no approved drafts to queue.")
         active = c.execute("SELECT COUNT(*) FROM campaign_queue_jobs WHERE campaign_id=? AND status NOT IN ('ACCEPTED','DRY_RUN','FAILED','CANCELLED')", (cid,)).fetchone()[0]
         if not active:
-            raise ValueError("This campaign has no pending recipients to start.")
+            raise ValueError(refused[0]["reason"] if refused else "This campaign has no pending recipients to start.")
         c.execute(
             """UPDATE campaigns SET status = CASE WHEN paused = 1 THEN 'PAUSED' ELSE 'QUEUED' END,
                started_at = COALESCE(started_at, ?), completed_at = NULL WHERE id = ?""",
             (now, cid),
         )
         c.commit()
-    return campaign_queue_detail(cid)
+    return {**campaign_queue_detail(cid), "refused": refused}
 
 
 def queue_selected_drafts(draft_ids, dry_run=False):
@@ -810,9 +867,88 @@ def queue_selected_drafts(draft_ids, dry_run=False):
         groups.setdefault(str(cid), []).append(int(d["id"]))
         queued_ids.append(int(d["id"]))
     results = []
+    by_id = {int(d["id"]): d for d in drafts}
     for cid, group in groups.items():
-        results.append(queue_campaign(cid, dry_run=dry_run, draft_ids=group, allow_paused=True))
+        try:
+            result = queue_campaign(cid, dry_run=dry_run, draft_ids=group, allow_paused=True)
+            refused = {r["draft_id"]: r["reason"] for r in result.pop("refused")}
+            results.append(result)
+        except ValueError as exc:
+            refused = dict.fromkeys(group, str(exc))
+        for draft_id, reason in refused.items():
+            queued_ids.remove(draft_id)
+            skipped.append({"draft_id": draft_id, "business": by_id[draft_id].get("business_name") or "",
+                            "email": by_id[draft_id].get("recipient_email") or "", "reason": reason})
     return {"campaigns": results, "queued_draft_ids": queued_ids, "skipped": skipped}
+
+
+def create_campaign_from_drafts(name, draft_ids):
+    """
+    Move unsent website emails into a new named campaign. The emails keep
+    their review state: nothing is approved or queued here.
+    """
+    name = str(name or "").strip()
+    ids = list(dict.fromkeys(int(i) for i in draft_ids))
+    if not name:
+        raise ValueError("Enter a campaign name.")
+    if not ids:
+        raise ValueError("Select at least one email.")
+    marks = ",".join("?" for _ in ids)
+    campaign = create_campaign(name, kind="website")
+    with con() as c:
+        c.row_factory = sqlite3.Row
+        c.execute("BEGIN IMMEDIATE")
+        rows = c.execute(
+            f"""SELECT d.id,d.recipient_email,d.status,d.context,p.kind,
+                (SELECT q.status FROM campaign_queue_jobs q WHERE q.draft_id=d.id
+                  AND q.status IN ('PENDING','RETRYING','PROCESSING') LIMIT 1) AS job
+                FROM email_drafts d LEFT JOIN campaigns p ON p.id=d.campaign_id
+                WHERE d.id IN ({marks}) ORDER BY d.id""", ids).fetchall()
+        moved, skipped, recipients = [], [], set()
+        for row in rows:
+            email = str(row["recipient_email"] or "").strip().lower()
+            if row["kind"] != "website":
+                reason = "Only Website Outreach emails can be added here."
+            elif row["status"] not in (AWAITING_REVIEW, APPROVED):
+                reason = f"The email is {row['status']}."
+            elif row["job"]:
+                reason = "The email is already queued."
+            elif email in recipients:
+                reason = f"Another selected email goes to {email}."
+            else:
+                recipients.add(email)
+                moved.append(row["id"])
+                continue
+            skipped.append({"draft_id": row["id"], "email": row["recipient_email"] or "", "reason": reason})
+        if not moved:
+            c.execute("DELETE FROM campaigns WHERE id=?", (campaign["id"],))
+            c.commit()
+            raise ValueError(skipped[0]["reason"] if skipped else "The selected emails no longer exist.")
+        moved_marks = ",".join("?" for _ in moved)
+        c.execute(f"DELETE FROM campaign_queue_jobs WHERE draft_id IN ({moved_marks})", moved)
+        c.execute(f"UPDATE email_drafts SET campaign_id=?,updated_at=? WHERE id IN ({moved_marks})", (campaign["id"], now_iso(), *moved))
+        c.execute("UPDATE campaigns SET status=? WHERE id=?", (_settled_status(c, campaign["id"]), campaign["id"]))
+        c.commit()
+    return {"campaign": campaign_queue_detail(campaign["id"]), "draft_ids": moved, "skipped": skipped}
+
+
+def queue_state(draft_ids):
+    """Queue status and error of the given drafts (drafts never queued are left out)."""
+    if not draft_ids:
+        return []
+    return _rows(f"SELECT draft_id,status,error FROM campaign_queue_jobs WHERE draft_id IN ({','.join('?' for _ in draft_ids)}) ORDER BY id",
+                 [int(i) for i in draft_ids])
+
+
+def touch_queue_job(job_id, claim_token):
+    """Heartbeat of the worker holding a job. False when the claim is no longer its own."""
+    return _exec("UPDATE campaign_queue_jobs SET claimed_at=? WHERE id=? AND claim_token=? AND status='PROCESSING'",
+                 (now_iso(), int(job_id), str(claim_token))).rowcount == 1
+
+
+def touch_campaign_execution(cid, token):
+    return _exec("UPDATE campaign_execution_jobs SET updated_at=? WHERE campaign_id=? AND claim_token=? AND status='PROCESSING'",
+                 (now_iso(), str(cid), str(token))).rowcount == 1
 
 
 def claim_queue_job():
@@ -850,8 +986,12 @@ def claim_queue_job():
     return result
 
 
-def finish_queue_job(job_id, claim_token, status, error="", accepted=False, retry_after=None):
-    """Complete or reschedule a claimed job only when the claim token matches."""
+def finish_queue_job(job_id, claim_token, status, error="", accepted=False, retry_after=None, count_attempt=True):
+    """
+    Complete or reschedule a claimed job only when the claim token matches.
+    count_attempt=False: nothing was attempted (pause, sending limit), so the
+    claim does not use up one of the job's delivery attempts.
+    """
     now = now_iso()
     init_outreach()
     with con() as c:
@@ -860,8 +1000,17 @@ def finish_queue_job(job_id, claim_token, status, error="", accepted=False, retr
         row = c.execute("SELECT campaign_id FROM campaign_queue_jobs WHERE id=? AND claim_token=?",
                         (int(job_id), str(claim_token))).fetchone()
         if not row:
+            if accepted:
+                # The claim was lost after the server accepted the email. The email is
+                # out, so the queue must say so whatever was recorded meanwhile.
+                c.execute("""UPDATE campaign_queue_jobs SET status='ACCEPTED',accepted_at=?,updated_at=?,claim_token=NULL,
+                           claimed_at=NULL,error='' WHERE id=? AND status!='ACCEPTED'""", (now, now, int(job_id)))
+                c.commit()
+                return True
             c.rollback()
             return False
+        if not count_attempt:
+            c.execute("UPDATE campaign_queue_jobs SET attempts=MAX(0,attempts-1) WHERE id=?", (int(job_id),))
         if retry_after:
             available = (_utc_from_iso(now) + timedelta(seconds=max(1, int(retry_after)))).isoformat(timespec="seconds")
             c.execute("""UPDATE campaign_queue_jobs SET status='RETRYING',available_at=?,updated_at=?,
@@ -897,21 +1046,24 @@ def finish_queue_job(job_id, claim_token, status, error="", accepted=False, retr
                 status = "RUNNING" if processing else "PREPARING" if preparing else "QUEUED"
                 c.execute("UPDATE campaigns SET status=?,completed_at=NULL WHERE id=?", (status, cid))
             else:
-                failed = c.execute("SELECT COUNT(*) FROM campaign_queue_jobs WHERE campaign_id=? AND status='FAILED'", (cid,)).fetchone()[0]
+                settled = _settled_status(c, cid)
                 c.execute("UPDATE campaigns SET status=?,completed_at=? WHERE id=?",
-                          ("COMPLETED_WITH_ERRORS" if failed else "COMPLETED", now, cid))
+                          (settled, now if settled.startswith("COMPLETED") else None, cid))
         c.commit()
     return True
 
 
-def recover_queue_jobs():
-    """Resolve claims left by a crashed process without replaying ambiguous SMTP sends."""
+def recover_queue_jobs(stale_after_seconds=120):
+    """
+    Resolve claims left by a crashed process without replaying ambiguous SMTP sends.
+    Living workers renew their claim every few seconds (touch_queue_job).
+    """
     init_outreach()
     now = now_iso()
     with con() as c:
         c.row_factory = sqlite3.Row
         c.execute("BEGIN IMMEDIATE")
-        cutoff = (_utc_from_iso(now) - timedelta(minutes=6)).isoformat(timespec="seconds")
+        cutoff = (_utc_from_iso(now) - timedelta(seconds=stale_after_seconds)).isoformat(timespec="seconds")
         rows = c.execute(
             """SELECT q.id,q.campaign_id,q.draft_id,d.status AS draft_status,d.sent_at AS draft_sent_at
                FROM campaign_queue_jobs q LEFT JOIN email_drafts d ON d.id=q.draft_id
@@ -941,9 +1093,9 @@ def recover_queue_jobs():
                 continue
             pending = c.execute("SELECT COUNT(*) FROM campaign_queue_jobs WHERE campaign_id=? AND status NOT IN ('ACCEPTED','DRY_RUN','FAILED','CANCELLED')", (campaign["id"],)).fetchone()[0]
             if not pending:
-                failed = c.execute("SELECT COUNT(*) FROM campaign_queue_jobs WHERE campaign_id=? AND status='FAILED'", (campaign["id"],)).fetchone()[0]
-                c.execute("UPDATE campaigns SET status=?,completed_at=COALESCE(completed_at,?) WHERE id=?",
-                          ("COMPLETED_WITH_ERRORS" if failed else "COMPLETED", now, campaign["id"]))
+                settled = _settled_status(c, campaign["id"])
+                c.execute("UPDATE campaigns SET status=?,completed_at=CASE WHEN ? THEN COALESCE(completed_at,?) END WHERE id=?",
+                          (settled, settled.startswith("COMPLETED"), now, campaign["id"]))
         c.execute("UPDATE campaign_send_limits SET lease_token=NULL,lease_until=NULL WHERE lease_until < ?", (now,))
         c.commit()
 
@@ -1100,15 +1252,15 @@ def filter_campaign_history(campaigns, period="all", now=None):
     return [c for c in campaigns if _campaign_within_window(c, period, now)]
 
 
-def create_website_batch(batch_id, urls, source="manual", source_lead_ids=None, original_sources=None, source_campaign_ids=None, source_statuses=None):
+def create_website_batch(batch_id, urls, source="manual", source_lead_ids=None, original_sources=None, source_campaign_ids=None, source_statuses=None, options=None):
     """Persist one independent website batch and its original URL/source associations."""
     now = now_iso()
     ids = list(source_lead_ids or [])
     init_outreach()
     with con() as c:
         c.execute("BEGIN IMMEDIATE")
-        c.execute("INSERT INTO website_outreach_batches(id,source,created_at,status,total) VALUES(?,?,?,'RUNNING',?)",
-                  (str(batch_id), str(source or "manual"), now, len(urls)))
+        c.execute("INSERT INTO website_outreach_batches(id,source,created_at,status,total,options) VALUES(?,?,?,'RUNNING',?,?)",
+                  (str(batch_id), str(source or "manual"), now, len(urls), json.dumps(options or {})))
         sources = list(original_sources or [])
         campaign_ids = list(source_campaign_ids or [])
         statuses = list(source_statuses or [])
@@ -1120,19 +1272,22 @@ def create_website_batch(batch_id, urls, source="manual", source_lead_ids=None, 
     return get_website_batch(batch_id)
 
 
-def update_website_batch_item(batch_id, position, *, status, lead_id=None, email="", error=""):
+WEBSITE_ITEM_OPEN = ("PENDING", "READING", "STUDYING")
+
+
+def update_website_batch_item(batch_id, position, *, status, lead_id=None, email="", error="", draft_id=None, note=""):
     now = now_iso()
     init_outreach()
     with con() as c:
         c.execute("BEGIN IMMEDIATE")
-        c.execute("UPDATE website_outreach_batch_items SET status=?,lead_id=?,email=?,error=?,updated_at=? WHERE batch_id=? AND position=?",
-                  (str(status), lead_id, str(email or ""), str(error or "")[:500], now, str(batch_id), int(position)))
+        c.execute("UPDATE website_outreach_batch_items SET status=?,lead_id=?,email=?,error=?,draft_id=?,note=?,updated_at=? WHERE batch_id=? AND position=?",
+                  (str(status), lead_id, str(email or ""), str(error or "")[:500], draft_id, str(note or "")[:500], now, str(batch_id), int(position)))
         c.execute("""UPDATE website_outreach_batches SET
-                    processed=(SELECT COUNT(*) FROM website_outreach_batch_items WHERE batch_id=? AND status!='PENDING'),
+                    processed=(SELECT COUNT(*) FROM website_outreach_batch_items WHERE batch_id=? AND status NOT IN ('PENDING','READING','STUDYING')),
                     emails_found=(SELECT COUNT(*) FROM website_outreach_batch_items WHERE batch_id=? AND trim(COALESCE(email,''))!=''),
                     no_email=(SELECT COUNT(*) FROM website_outreach_batch_items WHERE batch_id=? AND status='NO_EMAIL'),
                     failed=(SELECT COUNT(*) FROM website_outreach_batch_items WHERE batch_id=? AND status='FAILED'),
-                    status=CASE WHEN NOT EXISTS(SELECT 1 FROM website_outreach_batch_items WHERE batch_id=? AND status='PENDING') THEN 'COMPLETED' ELSE 'RUNNING' END
+                    status=CASE WHEN status='CANCELLED' THEN 'CANCELLED' WHEN NOT EXISTS(SELECT 1 FROM website_outreach_batch_items WHERE batch_id=? AND status IN ('PENDING','READING','STUDYING')) THEN 'COMPLETED' ELSE 'RUNNING' END
                     WHERE id=?""", (str(batch_id), str(batch_id), str(batch_id), str(batch_id), str(batch_id), str(batch_id)))
         c.commit()
     return get_website_batch(batch_id)
@@ -1143,8 +1298,64 @@ def get_website_batch(batch_id):
     if not rows:
         return None
     batch = rows[0]
+    batch["options"] = json.loads(batch.get("options") or "{}")
     batch["items"] = _rows("SELECT * FROM website_outreach_batch_items WHERE batch_id=? ORDER BY position", (str(batch_id),))
     return batch
+
+
+def website_batch_status(batch_id):
+    rows = _rows("SELECT status FROM website_outreach_batches WHERE id=?", (str(batch_id),))
+    return rows[0]["status"] if rows else None
+
+
+def interrupted_website_batches():
+    """Studies still marked as running (used at startup, when none can be)."""
+    return [r["id"] for r in _rows("SELECT id FROM website_outreach_batches WHERE status='RUNNING' ORDER BY created_at")]
+
+
+def cancel_website_batch(batch_id):
+    """Stop a study: websites not finished yet are marked CANCELLED, finished results stay."""
+    now = now_iso()
+    init_outreach()
+    with con() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("UPDATE website_outreach_batches SET status='CANCELLED' WHERE id=? AND status='RUNNING'", (str(batch_id),))
+        c.execute("UPDATE website_outreach_batch_items SET status='CANCELLED',error='Stopped by user.',updated_at=? "
+                  "WHERE batch_id=? AND status IN ('PENDING','READING')", (now, str(batch_id)))
+        c.commit()
+    return get_website_batch(batch_id)
+
+
+def reopen_website_batch(batch_id, statuses=("FAILED", "CANCELLED")):
+    """Put the given websites of a finished study back to PENDING. Returns how many."""
+    init_outreach()
+    with con() as c:
+        c.execute("BEGIN IMMEDIATE")
+        n = c.execute(f"UPDATE website_outreach_batch_items SET status='PENDING',error='',note='',updated_at=? "
+                      f"WHERE batch_id=? AND status IN ({','.join('?' for _ in statuses)})", (now_iso(), str(batch_id), *statuses)).rowcount
+        if n:
+            c.execute("UPDATE website_outreach_batches SET status='RUNNING' WHERE id=?", (str(batch_id),))
+        c.commit()
+    return n
+
+
+def save_website_pages(lead_id, pages):
+    """Replace the stored page texts of a company with those of its latest study."""
+    now = now_iso()
+    init_outreach()
+    with con() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("DELETE FROM website_pages WHERE lead_id=?", (int(lead_id),))
+        c.executemany("INSERT INTO website_pages(lead_id,url,title,content,fetched_at) VALUES(?,?,?,?,?)", [
+            (int(lead_id), str(p.get("url") or ""), str(p.get("title") or ""),
+             json.dumps({k: p.get(k) for k in ("description", "headings", "text", "structured", "features", "rendered") if p.get(k)},
+                        ensure_ascii=False), now) for p in pages])
+        c.commit()
+
+
+def website_pages(lead_id):
+    rows = _rows("SELECT url,title,content,fetched_at FROM website_pages WHERE lead_id=? ORDER BY id", (int(lead_id),))
+    return [{**json.loads(r.pop("content") or "{}"), **r} for r in rows]
 
 
 def list_website_batches(limit=100):
@@ -1333,7 +1544,7 @@ def pause_campaign(cid, reason="", by_failures=False):
 
 def resume_campaign(cid):
     _exec(
-        "UPDATE campaigns SET paused = 0, status=CASE WHEN EXISTS (SELECT 1 FROM campaign_execution_jobs e WHERE e.campaign_id=campaigns.id AND e.status IN ('PENDING','PROCESSING')) THEN 'QUEUED' WHEN EXISTS (SELECT 1 FROM campaign_queue_jobs q WHERE q.campaign_id=campaigns.id AND q.status IN ('PENDING','RETRYING','PROCESSING')) THEN 'QUEUED' ELSE status END, pause_reason = NULL, paused_at = NULL, paused_by_failures = 0 WHERE id = ?",
+        "UPDATE campaigns SET paused = 0, status=CASE WHEN EXISTS (SELECT 1 FROM campaign_execution_jobs e WHERE e.campaign_id=campaigns.id AND e.status IN ('PENDING','PROCESSING')) THEN 'QUEUED' WHEN EXISTS (SELECT 1 FROM campaign_queue_jobs q WHERE q.campaign_id=campaigns.id AND q.status IN ('PENDING','RETRYING','PROCESSING')) THEN 'QUEUED' WHEN status='PAUSED' THEN 'READY_TO_SEND' ELSE status END, pause_reason = NULL, paused_at = NULL, paused_by_failures = 0 WHERE id = ?",
         (str(cid),),
     )
     return get_campaign(cid)

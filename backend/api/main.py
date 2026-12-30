@@ -73,9 +73,11 @@ async def lifespan(_app):
     accounts.ensure_env_account()
     auth.seed_admin()
     from campaign_queue import start_workers, stop_workers
+    from outreach_workflows import resume_interrupted_studies
     recover_campaign_executions()
     recover_queue_jobs()
     start_workers()
+    resume_interrupted_studies()
     try:
         yield
     finally:
@@ -188,10 +190,12 @@ def public_config():
             "email_verification": bool(settings.email_verification_api_key),
             "osm": discovery_status.osm_status()["ok"],
             "overture": discovery_status.overture_status()["ok"],
+            "google_places": bool(settings.google_places_api_key),
+            "serper": bool(settings.serper_api_key),
         },
         # Ordered list for the integrations panel (ONEXA Personalized
         # Intelligence first). Status only - never secrets.
-        "integrations": discovery_status.integrations(),
+        "integrations": discovery_status.integrations() + discovery_status.website_search_integrations(),
         "smtp": {"host": settings.smtp_host, "port": settings.smtp_port, "tls": settings.smtp_use_tls},
         "counties_error": services_catalog.COUNTIES_ERROR,
     }

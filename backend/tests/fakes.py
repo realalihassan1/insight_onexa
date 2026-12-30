@@ -264,8 +264,8 @@ class FakeGemini:
             })
         # email generation
         return "```json\n" + json.dumps({
-            "subject": "Deck permit drawings support",
-            "body": "Hi team,\n\nWe help deck builders with permit-ready drawings.\n\nWould a quick call make sense?\n\nBest regards,\nSomeone Else",
+            "subject": "Handling project enquiries",
+            "body": "Hi team,\n\nWe help building companies automate how project enquiries are handled.\n\nWould a quick call make sense?\n\nBest regards,\nSomeone Else",
         }) + "\n```"
 
 
