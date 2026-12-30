@@ -4,16 +4,25 @@ import json
 import logging
 
 from ai import service_knowledge
-from ai.json_utils import parse_json_object
+from ai.json_utils import parse_json_object, with_feedback
+from utils.evidence import contains, normalize_text, resolve_source
 
 
 logger = logging.getLogger(__name__)
 SUITABILITY = {"suitable", "not_suitable", "needs_review"}
 OPPORTUNITY_DECISIONS = {"pursue", "defer", "not_applicable"}
 EVIDENCE_TYPES = {"verified_fact", "reasonable_possibility", "unknown"}
+# The names the model may cite besides page URLs. They are stated in the
+# prompt; other wordings of the same names are recognised in _evidence().
+SOURCE_LABELS = ("Prompt 1 research", "Prompt 2 website_digital", "Prompt 2 automation", "Provided business information")
+_LABEL_ALIASES = {
+    "prompt 1": "Prompt 1 research", "prompt 1 business research": "Prompt 1 research", "business research": "Prompt 1 research",
+    "prompt 2 website digital": "Prompt 2 website_digital", "website_digital": "Prompt 2 website_digital",
+    "automation": "Prompt 2 automation", "business information provided": "Provided business information",
+}
 
 
-def build_prompt(research, opportunities):
+def build_prompt(research, opportunities, page_sources=()):
     service_options = [
         {"id": item["id"], "name": item["category"], "summary": item["summary"],
          "prospect_types": item["prospect_types"], "use_cases": item["use_cases"], "cautions": item["cautions"]}
@@ -33,6 +42,9 @@ AVAILABLE ONEXA SERVICES (select only exact IDs from this catalogue):
 
 Rules:
 - Base the decision on evidence in Prompt 1 and Prompt 2. Do not add business facts.
+- Every evidence "source" must be one of these exact values: {", ".join(f'"{x}"' for x in (*SOURCE_LABELS, *sorted(page_sources)))}. Evidence with any other source is discarded.
+- A suitable decision needs at least one decision_evidence item and at least one opportunity assessed as "pursue".
+- Copy each opportunity name word for word from Prompt 2, both in opportunity_assessments and in supporting_opportunities.
 - Distinguish verified facts, reasonable possibilities, and unknowns in each evidence item.
 - A reasonable possibility is a potential fit, not a confirmed business problem.
 - If research is limited or required evidence is missing, use needs_review. Limited information alone must not produce not_suitable.
@@ -58,15 +70,26 @@ Return valid JSON only, exactly:
 }}"""
 
 
-def _evidence(items, allowed_sources):
+def _all_text(node):
+    if isinstance(node, dict):
+        return " \n ".join(_all_text(v) for v in node.values())
+    if isinstance(node, (list, tuple)):
+        return " \n ".join(_all_text(v) for v in node)
+    return str(node or "")
+
+
+def _evidence(items, allowed_sources, known_text=""):
     clean = []
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, dict):
             continue
         finding = str(item.get("finding") or "").strip()[:600]
         source = str(item.get("source") or "").strip()[:2000]
+        source = resolve_source(_LABEL_ALIASES.get(normalize_text(source), source), allowed_sources)
         kind = str(item.get("evidence_type") or "").strip().lower()
-        if finding and source in allowed_sources and kind in EVIDENCE_TYPES:
+        if finding and source and kind in EVIDENCE_TYPES:
+            if kind == "verified_fact" and not contains(known_text, finding):
+                kind = "reasonable_possibility"  # a paraphrase is not a verified quote
             clean.append({"finding": finding, "source": source, "evidence_type": kind})
     return clean[:30]
 
@@ -83,6 +106,7 @@ def verify(raw, research, opportunities, allowed_sources):
     if not isinstance(raw.get("research_complete"), bool):
         raise ValueError("Prompt 3 must return research_complete as a boolean.")
 
+    known_text = _all_text([research, opportunities])
     known_services = {str(item["id"]): item for item in service_knowledge.services()}
     selected = []
     for item in raw.get("selected_services") if isinstance(raw.get("selected_services"), list) else []:
@@ -100,7 +124,7 @@ def verify(raw, research, opportunities, allowed_sources):
         raise ValueError("Prompt 3 marked the business suitable without selecting a valid service.")
 
     available_opportunities = {
-        str(item.get("opportunity") or "").strip()
+        normalize_text(item.get("opportunity")): str(item.get("opportunity") or "").strip()
         for section in opportunities.values() if isinstance(section, dict)
         for item in (section.get("opportunities") or []) if isinstance(item, dict)
     }
@@ -112,23 +136,28 @@ def verify(raw, research, opportunities, allowed_sources):
         decision = str(item.get("decision") or "").strip().lower()
         if isinstance(item_score, bool) or not isinstance(item_score, (int, float)) or not 0 <= item_score <= 100 or decision not in OPPORTUNITY_DECISIONS:
             continue
-        opportunity_name = str(item.get("opportunity") or "").strip()[:300]
-        if not opportunity_name or opportunity_name not in available_opportunities:
+        opportunity_name = available_opportunities.get(normalize_text(item.get("opportunity")), "")
+        if not opportunity_name:
             continue
         clean_opportunities.append({
             "opportunity": opportunity_name, "score": int(item_score), "decision": decision,
-            "evidence": _evidence(item.get("evidence"), allowed_sources),
+            "evidence": _evidence(item.get("evidence"), allowed_sources, known_text),
         })
 
     pursued_opportunities = {item["opportunity"] for item in clean_opportunities if item["decision"] == "pursue"}
+    for item in selected:
+        item["supporting_opportunities"] = [available_opportunities.get(normalize_text(name), name)
+                                            for name in item["supporting_opportunities"]]
     selected = [item for item in selected
                 if any(name in pursued_opportunities for name in item["supporting_opportunities"])]
 
-    source_evidence = _evidence(raw.get("decision_evidence"), allowed_sources)
+    source_evidence = _evidence(raw.get("decision_evidence"), allowed_sources, known_text)
     if status == "suitable" and not source_evidence:
         raise ValueError("Prompt 3 marked the business suitable without supporting evidence.")
     if status == "suitable" and not any(item["decision"] == "pursue" for item in clean_opportunities):
         raise ValueError("Prompt 3 marked the business suitable without a pursued opportunity.")
+    if status == "suitable" and not selected:
+        raise ValueError("Each selected service must list a pursued opportunity, named exactly as in Prompt 2, in supporting_opportunities.")
     if not research.get("business_identity", {}).get("business_name") and status != "needs_review":
         raise ValueError("Prompt 3 must use needs_review when business identity is not established.")
     return {
@@ -145,7 +174,9 @@ def assess(client, research, opportunities, allowed_sources, *, attempts=2):
     last_error = ""
     for attempt in range(1, max(1, attempts) + 1):
         try:
-            raw = parse_json_object(client.generate(build_prompt(research, opportunities)))
+            page_sources = [s for s in allowed_sources if s not in SOURCE_LABELS]
+            prompt = with_feedback(build_prompt(research, opportunities, page_sources), last_error)
+            raw = parse_json_object(client.generate(prompt))
             result = verify(raw, research, opportunities, allowed_sources)
             return {"result": result, "status": "succeeded", "attempts": attempt, "error": ""}
         except Exception as exc:  # noqa: BLE001

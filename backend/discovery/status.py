@@ -84,6 +84,16 @@ def integrations():
     ]
 
 
+def website_search_integrations():
+    """Search providers of Website Discovery, shown after the entries above."""
+    return [
+        _entry("google_places", "Google Places", "configured" if settings.google_places_api_key else "not_configured",
+               "Website Discovery: Google business listings (GOOGLE_PLACES_API_KEY)."),
+        _entry("serper", "Google web search (Serper)", "configured" if settings.serper_api_key else "not_configured",
+               "Website Discovery: Google web results (SERPER_API_KEY)."),
+    ]
+
+
 def check(key):
     """Live connectivity check for one data-source integration."""
     started = time.monotonic()

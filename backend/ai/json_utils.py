@@ -4,6 +4,14 @@ import json
 import re
 
 
+def with_feedback(prompt, last_error):
+    """The same prompt plus why the previous answer was rejected (used on retries)."""
+    if not last_error:
+        return prompt
+    return (f"{prompt}\n\nYOUR PREVIOUS ANSWER WAS REJECTED: {str(last_error)[:400]}\n"
+            "Return the complete corrected JSON. Do not invent evidence to satisfy this message.")
+
+
 def parse_json_object(raw):
     """
     Return the JSON object contained in an AI response.

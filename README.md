@@ -115,9 +115,17 @@ and redeploying the frontend.
    3. Tick ready emails and click **Send**. The confirmation shows every
       recipient, subject, sending account and the full email, each with a
       **Remove** button. Use **Dry Run** first.
-4. **Website Outreach.** Enter a company's website: the AI decides whether it
-   is a relevant prospect (with quotes checked against the website) and writes
-   a context-based email only for relevant companies.
+4. **Website Outreach.**
+   1. **Find websites:** enter a keyword and a location. Results come from the
+      Google Places API and/or Serper (Google web results), are checked, and
+      are free of duplicates, directories and social pages. Tick the ones you
+      want, or paste addresses yourself.
+   2. **Study Businesses:** each website is read (menu pages, services, about,
+      contact), researched and assessed, and an individual email is written for
+      every good fit with a usable address. The study is saved as it runs and
+      continues after a restart. Open **Research** to see the evidence.
+   3. **Review results:** edit and approve each email, then send the approved
+      ones or put them into a named campaign and start it in **Campaign Queue**.
 5. **Manual Email.** Only have an email address? Write a general
    introduction to ONEXA; nothing is assumed about the recipient.
 6. **Campaign History.** Every campaign with its ready / sent / failed counts
@@ -265,6 +273,17 @@ The tests start the real API on a temporary database. Only Foursquare,
 Gemini, the prospect websites and the SMTP server are replaced with local
 fakes, so no email is sent and no API quota is used. To type-check the
 frontend, run `npm run typecheck` in `frontend`.
+
+## Website discovery keys
+
+Set `GOOGLE_PLACES_API_KEY` (enable *Places API (New)* and billing in Google
+Cloud) or `SERPER_API_KEY`, then restart the backend. Google's older Custom
+Search JSON API is closed to new customers and is not used. Google's terms limit
+storing Places content, so search results are shown but not saved; only the
+websites you choose to study are stored, with what their own pages say.
+
+Pages that only work with JavaScript open in the Chromium that Playwright
+installs, or in an installed Chrome or Edge.
 
 ## Business Website Extractor directory adapters
 

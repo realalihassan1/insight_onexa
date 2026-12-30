@@ -847,32 +847,65 @@ export interface WebsiteResult {
   open_draft: { id: number; status: DraftStatus } | null;
 }
 
-export interface WebsiteBatchRow {
+/** One website of a study (GET /api/website-outreach/batches/{id}). */
+export interface StudyItem {
+  position: number;
   url: string;
-  status: "ok" | "error" | "duplicate" | "QUALIFIED" | "NO_EMAIL" | "REJECTED" | "REVIEW" | "FAILED";
-  error?: string;
-  lead?: Lead;
-  analysis?: WebsiteAnalysis;
-  intelligence?: WebsiteIntelligence;
-  site?: WebsiteSite;
-  open_draft?: { id: number; status: DraftStatus } | null;
+  status: string;
+  error: string;
+  note: string;
+  lead_id: number | null;
+  email: string;
+  business_name?: string;
+  industry?: string;
+  suitability?: string;
+  score?: number | null;
+  rationale?: string;
+  pages_read?: number;
+  opportunities?: string[];
+  draft_id: number | null;
+  draft_status?: DraftStatus | "";
+  draft_subject?: string;
+  /** Name of the campaign the email was put into, if any. */
+  campaign?: string;
+  queue_status?: string;
+  queue_error?: string;
 }
 
-export interface WebsiteBatchResult {
-  results: WebsiteBatchRow[];
+export interface WebsiteBatchSummary {
+  id: string;
+  source: string;
+  created_at: string;
+  status: string;
   total: number;
-  relevant?: number;
-  qualified?: number;
-  no_email?: number;
-  failed?: number;
-  batch_id?: string;
-  id?: string;
-  type?: "website_batch" | string;
-  status?: "queued" | "running" | "succeeded" | "failed";
-  progress?: { current: number; total: number; message: string };
-  result?: WebsiteBatchResult;
-  error?: string | null;
-  params?: { batch_id?: string; urls?: string[]; source?: string };
+  processed: number;
+  emails_found: number;
+  no_email: number;
+  failed: number;
+}
+
+export interface WebsiteBatch extends WebsiteBatchSummary {
+  items: StudyItem[];
+}
+
+export interface DiscoveryProvider {
+  key: string;
+  name: string;
+  configured: boolean;
+  detail: string;
+  setting: string;
+}
+
+export interface WebsiteDiscoveryResult {
+  keyword: string;
+  location: string;
+  requested: number;
+  listed: number;
+  pages: number;
+  warnings: string[];
+  results: { url: string; name: string; description: string; address: string; phone: string; provider: string; score: number; page_title: string; lead_id: number | null; already_emailed: boolean }[];
+  excluded: { url: string; name: string; reason: string }[];
+  unreachable: { url: string; name: string; reason: string }[];
 }
 
 export interface WebsiteDraftBatchResult {

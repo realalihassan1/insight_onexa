@@ -38,6 +38,13 @@ def _int(name, default):
         return default
 
 
+def _float(name, default):
+    try:
+        return float(os.getenv(name, "") or default)
+    except ValueError:
+        return default
+
+
 def _path(name, default: Path) -> Path:
     raw = os.getenv(name, "").strip()
     if not raw:
@@ -121,6 +128,20 @@ class Settings:
     # --- Present in the original .env but NOT used by any original code ---
     email_finder_api_key: str = os.getenv("EMAIL_FINDER_API_KEY", "")
     email_verification_api_key: str = os.getenv("EMAIL_VERIFICATION_API_KEY", "")
+
+    # --- Website discovery (optional; at least one key enables it) ---
+    # Google Places API (New), official: business listings with their website.
+    google_places_api_key: str = os.getenv("GOOGLE_PLACES_API_KEY", "").strip()
+    # Serper.dev: Google web search results through a supported API.
+    serper_api_key: str = os.getenv("SERPER_API_KEY", "").strip()
+
+    # --- Reading prospect websites ---
+    scraper_max_pages: int = min(25, max(1, _int("SCRAPER_MAX_PAGES", 8)))
+    scraper_page_delay_seconds: float = max(0.0, _float("SCRAPER_PAGE_DELAY_SECONDS", 0.2))
+    scraper_render_js: bool = b(os.getenv("SCRAPER_RENDER_JS", "") or "true", True)
+    study_concurrency: int = min(8, max(1, _int("STUDY_CONCURRENCY", 3)))
+    # Look up whether a found email's domain can receive mail (public DNS over HTTPS).
+    email_mx_check: bool = b(os.getenv("EMAIL_MX_CHECK", "") or "true", True)
 
     # --- SMTP (original) ---
     smtp_host: str = os.getenv("SMTP_HOST", "")

@@ -306,7 +306,7 @@ export function DraftEditor({
         <div className="mb-4">
           <Alert tone="info" title="Website-based email">
             Written from facts found on {draft.website ? draft.website.replace(/^https?:\/\//, "").replace(/\/$/, "") : "the company’s website"}. AI
-            Prompt 3 suitability: <DecisionBadge decision={siteDecision} />
+            assessment: <DecisionBadge decision={siteDecision} />
             {siteOverride && (
               <>
                 {" "}
